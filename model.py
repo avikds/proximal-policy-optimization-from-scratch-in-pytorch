@@ -167,3 +167,91 @@ def gaussian_kl(mean_old, log_std_old, mean, log_std):
     # Sum over action dimensions to obtain one KL value per batch row.
     return kl.sum(dim=-1)
 
+# Step 3 - collect_segments
+def collect_segments(env, obs, policy, value_fn, T, generator=None):
+    """
+    Collect T-step rollout segments from N parallel actors.
+
+    At each timestep, the old policy selects actions for all actors.
+    The function records observations, actions, log-probabilities,
+    rewards, episode termination flags, and value estimates.
+
+    Args:
+        env: Vectorized environment containing N parallel actors.
+        obs: Initial observations, shape (N, obs_dim).
+        policy: Gaussian policy with sample() and log_prob() methods.
+        value_fn: Value function returning V(s) with shape (N,).
+        T: Number of timesteps to collect per actor.
+        generator: Optional PyTorch random number generator.
+
+    Returns:
+        batch: Dictionary containing stacked rollout tensors:
+            obs:       (T, N, obs_dim)
+            actions:   (T, N, act_dim)
+            log_probs: (T, N)
+            rewards:   (T, N)
+            dones:     (T, N)
+            values:    (T + 1, N)
+
+        obs: Final observations after collecting the segment.
+    """
+
+    # Store rollout data for each timestep.
+    observations = []
+    actions = []
+    log_probs = []
+    rewards = []
+    dones = []
+    values = []
+
+    # Collect rollouts without computing gradients.
+    with torch.no_grad():
+
+        for _ in range(T):
+
+            # Convert current observations into a float32 tensor.
+            o = torch.as_tensor(obs, dtype=torch.float32)
+
+            # Sample actions from the old policy.
+            a = policy.sample(o, generator=generator)
+
+            # Calculate action log-probabilities under the old policy.
+            log_p = policy.log_prob(o, a)
+
+            # Estimate the value of the current observations.
+            v = value_fn(o)
+
+            # Record the current observations, actions,
+            # log-probabilities, and value estimates.
+            observations.append(o)
+            actions.append(a)
+            log_probs.append(log_p)
+            values.append(v)
+
+            # Execute the sampled actions in the vectorized environment.
+            obs, r, d = env.step(a.cpu().numpy())
+
+            # Record rewards and episode termination flags.
+            rewards.append(torch.as_tensor(r, dtype=torch.float32))
+            dones.append(torch.as_tensor(d, dtype=torch.float32))
+
+        # Evaluate the final observations to obtain bootstrap values.
+        final_obs = torch.as_tensor(obs, dtype=torch.float32)
+        final_values = value_fn(final_obs)
+
+        # Append the value estimate of the state after the segment.
+        values.append(final_values)
+
+    # Stack collected data along the timestep dimension.
+    batch = {
+        "obs": torch.stack(observations),
+        "actions": torch.stack(actions),
+        "log_probs": torch.stack(log_probs),
+        "rewards": torch.stack(rewards),
+        "dones": torch.stack(dones),
+        "values": torch.stack(values),
+    }
+
+    # Return the collected batch and observations for the next segment.
+    return batch, obs
+
