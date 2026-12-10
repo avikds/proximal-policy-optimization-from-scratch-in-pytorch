@@ -255,3 +255,58 @@ def collect_segments(env, obs, policy, value_fn, T, generator=None):
     # Return the collected batch and observations for the next segment.
     return batch, obs
 
+# Step 4 - truncated_gae
+def truncated_gae(rewards, values, dones, gamma=0.99, lam=0.95):
+    """
+    Compute truncated Generalized Advantage Estimates (GAE).
+
+    The calculation proceeds backwards through the rollout segment,
+    using the final value estimate for bootstrapping and preventing
+    advantages from propagating across episode boundaries.
+
+    Args:
+        rewards: Rewards, shape (T, N).
+        values: Value estimates, shape (T + 1, N).
+                The final row contains the value of the state
+                following the rollout segment.
+        dones: Episode termination flags, shape (T, N).
+               A value of 1 indicates an episode ended.
+        gamma: Discount factor.
+        lam: GAE lambda parameter.
+
+    Returns:
+        advantages: Tensor of shape (T, N) containing GAE estimates.
+    """
+
+    # Number of timesteps in the rollout segment.
+    T = rewards.shape[0]
+
+    # Initialize the advantage tensor.
+    advantages = torch.zeros_like(rewards)
+
+    # Initialize the running advantage for the backward calculation.
+    gae = torch.zeros_like(rewards[0])
+
+    # Calculate generalized advantages backwards through time.
+    for t in reversed(range(T)):
+
+        # Prevent value bootstrapping across episode boundaries.
+        non_terminal = 1.0 - dones[t]
+
+        # Calculate the temporal-difference residual.
+        delta = (
+            rewards[t]
+            + gamma * values[t + 1] * non_terminal
+            - values[t]
+        )
+
+        # Recursive GAE calculation.
+        # The termination mask also prevents carrying advantages
+        # from a subsequent episode into the current episode.
+        gae = delta + gamma * lam * non_terminal * gae
+
+        # Store the advantage for the current timestep.
+        advantages[t] = gae
+
+    return advantages
+
