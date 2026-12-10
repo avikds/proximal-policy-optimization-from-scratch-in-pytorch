@@ -22,6 +22,7 @@ python scaffold.py
 - [x] **10.** combined_objective
 - [x] **11.** train_shared
 - [x] **12.** surrogate_along_update
+- [x] **13.** normalized_scores
 
 ---
 

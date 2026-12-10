@@ -1299,3 +1299,180 @@ def surrogate_along_update(policy_old, policy_new, obs, actions, advantages, fac
 
     return results
 
+# Step 13 - normalized_scores
+import numpy as np
+
+
+def run_score(episode_returns, last=20):
+    """
+    Calculate the mean total reward of the last completed episodes.
+
+    If fewer than `last` episodes are available, all available
+    episode returns are used.
+
+    Args:
+        episode_returns: Sequence of completed episode returns.
+        last: Number of most recent episodes to average.
+
+    Returns:
+        Mean episode return as a Python float.
+    """
+
+    # Select the most recent episode returns.
+    recent_returns = episode_returns[-last:]
+
+    # Calculate and return their mean.
+    return float(np.mean(recent_returns))
+
+
+def random_score(env_name, episodes=100, seed=0):
+    """
+    Evaluate a uniformly random policy on an environment.
+
+    Supports both continuous and discrete action spaces.
+
+    For continuous actions, samples uniformly from [-1, 1].
+    For discrete actions, samples uniformly from available actions.
+
+    Args:
+        env_name: Name of the environment.
+        episodes: Number of completed episodes to evaluate.
+        seed: Random seed for reproducibility.
+
+    Returns:
+        Mean total reward over the first `episodes` completed episodes
+        as a Python float.
+    """
+
+    # Create an environment with one parallel actor.
+    env = make_env(env_name, 1, seed)
+
+    # Initialize a dedicated NumPy random number generator.
+    rng = np.random.default_rng(seed)
+
+    # Reset the environment.
+    obs = env.reset()
+
+    # Continue collecting episodes until the requested number
+    # of completed episodes has been reached.
+    while len(env.episode_returns) < episodes:
+
+        # Generate uniformly random actions based on the action space.
+        if env.discrete:
+
+            # Sample a random discrete action.
+            actions = rng.integers(
+                0,
+                env.act_dim,
+                1
+            )
+
+        else:
+
+            # Sample continuous actions uniformly from [-1, 1].
+            actions = rng.uniform(
+                -1,
+                1,
+                (1, env.act_dim)
+            )
+
+        # Execute the random action in the environment.
+        obs, rewards, dones = env.step(actions)
+
+    # Calculate the mean of the first requested completed episodes.
+    return float(np.mean(env.episode_returns[:episodes]))
+
+
+def normalized_scores(runs, random_scores):
+    """
+    Calculate normalized PPO scores across environments and settings.
+
+    Each environment is normalized independently using:
+        - Random policy score as the baseline (0).
+        - Best observed run score as the upper reference (1).
+
+    Individual normalized scores are then averaged across
+    all available environments and random seeds for each setting.
+
+    Args:
+        runs: Nested dictionary of experimental results:
+              runs[setting][env] = list of run scores, one per seed.
+
+        random_scores: Dictionary containing random policy scores:
+                       random_scores[env] = random policy score.
+
+    Returns:
+        Dictionary mapping each setting to its mean normalized score.
+    """
+
+    # Identify all environments included in the experiments.
+    environments = {
+        env
+        for setting_runs in runs.values()
+        for env in setting_runs
+    }
+
+    # ---------------------------------------------------------
+    # 1. Find the best single-run score for each environment.
+    # ---------------------------------------------------------
+
+    best_scores = {}
+
+    for env in environments:
+
+        # Gather all run scores for the current environment
+        # across every experimental setting and random seed.
+        env_scores = [
+            score
+            for setting_runs in runs.values()
+            for score in setting_runs.get(env, [])
+        ]
+
+        if not env_scores:
+            raise ValueError(
+                f"No run scores available for environment: {env}"
+            )
+
+        # The highest individual run score is the reference score.
+        best_scores[env] = max(env_scores)
+
+    # ---------------------------------------------------------
+    # 2. Normalize and average scores for each setting.
+    # ---------------------------------------------------------
+
+    normalized = {}
+
+    for setting, setting_runs in runs.items():
+
+        setting_scores = []
+
+        for env, scores in setting_runs.items():
+
+            # Retrieve the random policy baseline.
+            random = random_scores[env]
+
+            # Retrieve the best observed run for this environment.
+            best = best_scores[env]
+
+            # Calculate the normalization denominator.
+            denominator = best - random
+
+            # A zero denominator means no run exceeds the baseline.
+            if denominator == 0:
+                env_normalized = [0.0] * len(scores)
+
+            else:
+                # Normalize each individual run score.
+                env_normalized = [
+                    (score - random) / denominator
+                    for score in scores
+                ]
+
+            # Collect normalized scores across environments and seeds.
+            setting_scores.extend(env_normalized)
+
+        # Calculate the mean normalized score for this setting.
+        normalized[setting] = float(np.mean(setting_scores))
+
+    return normalized
+
