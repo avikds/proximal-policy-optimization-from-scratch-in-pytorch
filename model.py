@@ -310,3 +310,45 @@ def truncated_gae(rewards, values, dones, gamma=0.99, lam=0.95):
 
     return advantages
 
+# Step 5 - surrogate_objective
+def surrogate_objective(log_prob, old_log_prob, advantages, eps=None):
+    """
+    Compute the unclipped or clipped PPO surrogate objective.
+
+    The objective is maximized and averaged over the minibatch.
+
+    Args:
+        log_prob: Current policy log-probabilities, shape (B,).
+        old_log_prob: Old policy log-probabilities, shape (B,).
+        advantages: Estimated advantages, shape (B,).
+        eps: Clipping parameter. If None, computes the unclipped
+             probability-ratio objective.
+
+    Returns:
+        Scalar tensor containing the mean surrogate objective.
+    """
+
+    # Calculate the probability ratio between the current and old policies.
+    ratio = torch.exp(log_prob - old_log_prob)
+
+    # Unclipped probability-ratio objective.
+    if eps is None:
+        return (ratio * advantages).mean()
+
+    # Clip the probability ratio to the interval [1 - eps, 1 + eps].
+    clipped_ratio = torch.clamp(
+        ratio,
+        min=1.0 - eps,
+        max=1.0 + eps
+    )
+
+    # Calculate the clipped surrogate objective.
+    # Taking the minimum produces the pessimistic objective.
+    unclipped_objective = ratio * advantages
+    clipped_objective = clipped_ratio * advantages
+
+    return torch.minimum(
+        unclipped_objective,
+        clipped_objective
+    ).mean()
+
