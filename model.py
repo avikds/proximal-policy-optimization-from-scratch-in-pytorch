@@ -748,3 +748,120 @@ def train_ppo(env_name, kind, eps=0.2, beta=1.0, d_targ=None, total_steps=20480,
         "value_net": value_net
     }
 
+# Step 9 - SharedActorCritic
+class SharedActorCritic(nn.Module):
+    """
+    Actor-critic network with shared hidden layers.
+
+    The shared trunk extracts features from observations.
+    Two separate heads use these features to produce:
+        - Policy logits for discrete actions.
+        - State-value estimates.
+    """
+
+    def __init__(self, obs_dim, n_actions, hidden=64):
+        super().__init__()
+
+        # Shared feature-extraction network.
+        self.trunk = nn.Sequential(
+            nn.Linear(obs_dim, hidden),
+            nn.Tanh(),
+            nn.Linear(hidden, hidden),
+            nn.Tanh()
+        )
+
+        # Policy head: produces logits for each discrete action.
+        self.pi_head = nn.Linear(hidden, n_actions)
+
+        # Value head: produces a scalar state-value estimate.
+        self.v_head = nn.Linear(hidden, 1)
+
+    def forward(self, obs):
+        """
+        Compute policy logits and state-value estimates.
+
+        Args:
+            obs: Observations, shape (B, obs_dim).
+
+        Returns:
+            logits: Policy logits, shape (B, n_actions).
+            values: State-value estimates, shape (B,).
+        """
+
+        # Extract shared features.
+        features = self.trunk(obs)
+
+        # Compute outputs from the separate policy and value heads.
+        logits = self.pi_head(features)
+        values = self.v_head(features).squeeze(-1)
+
+        return logits, values
+
+    def log_prob(self, obs, actions):
+        """
+        Calculate log-probabilities of selected discrete actions.
+
+        Args:
+            obs: Observations, shape (B, obs_dim).
+            actions: Integer action indices, shape (B,).
+
+        Returns:
+            Log-probabilities, shape (B,).
+        """
+
+        # Obtain policy logits.
+        logits, _ = self.forward(obs)
+
+        # Compute log-probabilities using log-softmax.
+        log_probs = torch.log_softmax(logits, dim=-1)
+
+        # Select the log-probability corresponding to each action.
+        return log_probs.gather(
+            dim=-1,
+            index=actions.long().unsqueeze(-1)
+        ).squeeze(-1)
+
+    def value(self, obs):
+        """
+        Return state-value estimates.
+
+        Args:
+            obs: Observations, shape (B, obs_dim).
+
+        Returns:
+            State-value estimates, shape (B,).
+        """
+
+        _, values = self.forward(obs)
+
+        return values
+
+    def sample(self, obs, generator=None):
+        """
+        Sample one discrete action for each observation.
+
+        Actions are sampled from the categorical policy distribution.
+
+        Args:
+            obs: Observations, shape (B, obs_dim).
+            generator: Optional PyTorch random number generator.
+
+        Returns:
+            Sampled integer actions, shape (B,).
+        """
+
+        # Obtain policy logits.
+        logits, _ = self.forward(obs)
+
+        # Convert logits into action probabilities.
+        probs = torch.softmax(logits, dim=-1)
+
+        # Sample one action for each observation.
+        actions = torch.multinomial(
+            probs,
+            num_samples=1,
+            generator=generator
+        )
+
+        return actions.squeeze(-1)
+
