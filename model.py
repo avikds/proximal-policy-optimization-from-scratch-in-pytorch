@@ -626,3 +626,125 @@ def ppo_update(policy, value_net, optimizer, batch, kind, eps=0.2, beta=1.0, d_t
         "beta": float(beta)
     }
 
+# Step 8 - train_ppo
+def train_ppo(env_name, kind, eps=0.2, beta=1.0, d_targ=None, total_steps=20480, n_actors=4, T=128, epochs=10,
+              minibatch=64, lr=3e-4, seed=0):
+    """
+    Train a continuous-control agent using Proximal Policy Optimization.
+
+    The training loop alternates between collecting rollout segments
+    from parallel actors and updating the policy and value networks.
+
+    Args:
+        env_name: Name of the continuous-control environment.
+        kind: PPO surrogate objective ("none", "clip", or "kl").
+        eps: Clipping parameter for the clipped objective.
+        beta: Initial KL penalty coefficient.
+        d_targ: Target KL divergence for adaptive beta adjustment.
+        total_steps: Total environment steps to perform.
+        n_actors: Number of parallel environment actors.
+        T: Number of rollout timesteps per actor per iteration.
+        epochs: Number of optimization epochs per iteration.
+        minibatch: Minibatch size for policy updates.
+        lr: Adam learning rate.
+        seed: Random seed for reproducibility.
+
+    Returns:
+        Dictionary containing:
+            "returns": Completed episode returns.
+            "stats": PPO update statistics for each iteration.
+            "policy": Trained Gaussian policy.
+            "value_net": Trained value network.
+    """
+
+    # ---------------------------------------------------------
+    # 1. Initialize random seeds and the environment.
+    # ---------------------------------------------------------
+
+    torch.manual_seed(seed)
+
+    # Create a dedicated random number generator.
+    gen = torch.Generator().manual_seed(seed)
+
+    # Create the vectorized environment with parallel actors.
+    env = make_env(env_name, n_actors, seed)
+
+    # ---------------------------------------------------------
+    # 2. Initialize the policy and value networks.
+    # ---------------------------------------------------------
+
+    policy = GaussianPolicy(
+        env.obs_dim,
+        env.act_dim
+    )
+
+    value_net = mlp(
+        env.obs_dim,
+        1
+    )
+
+    # Create one optimizer containing parameters of both networks.
+    optimizer = torch.optim.Adam(
+        list(policy.parameters()) + list(value_net.parameters()),
+        lr=lr
+    )
+
+    # ---------------------------------------------------------
+    # 3. Reset the environment and initialize training records.
+    # ---------------------------------------------------------
+
+    obs = env.reset()
+
+    stats = []
+
+    # Number of PPO updates required to cover the requested steps.
+    num_updates = total_steps // (n_actors * T)
+
+    # ---------------------------------------------------------
+    # 4. Run the actor-critic training loop.
+    # ---------------------------------------------------------
+
+    for _ in range(num_updates):
+
+        # Collect T-step rollout segments from all parallel actors.
+        batch, obs = collect_segments(
+            env,
+            obs,
+            policy,
+            lambda o: value_net(o).squeeze(-1),
+            T,
+            generator=gen
+        )
+
+        # Optimize the policy and value networks using the collected data.
+        update_stats = ppo_update(
+            policy,
+            value_net,
+            optimizer,
+            batch,
+            kind,
+            eps=eps,
+            beta=beta,
+            d_targ=d_targ,
+            epochs=epochs,
+            minibatch=minibatch,
+            generator=gen
+        )
+
+        # Preserve the updated KL penalty coefficient for the next iteration.
+        beta = update_stats["beta"]
+
+        # Store the statistics of the current PPO update.
+        stats.append(update_stats)
+
+    # ---------------------------------------------------------
+    # 5. Return the training results and trained networks.
+    # ---------------------------------------------------------
+
+    return {
+        "returns": env.episode_returns,
+        "stats": stats,
+        "policy": policy,
+        "value_net": value_net
+    }
+
