@@ -414,3 +414,215 @@ def update_beta(beta, d, d_targ):
     # Keep the coefficient unchanged when KL is within the target range.
     return beta
 
+# Step 7 - ppo_update
+def ppo_update(policy, value_net, optimizer, batch, kind, eps=0.2, beta=1.0, d_targ=None, epochs=10,
+               minibatch=64, gamma=0.99, lam=0.95, generator=None):
+    """
+    Perform one PPO policy update using multiple epochs of minibatch Adam.
+
+    Supports three surrogate objectives:
+        - "none": Unclipped probability-ratio objective (L^CPI).
+        - "clip": Clipped surrogate objective (L^CLIP).
+        - "kl": KL-penalized objective (L^KLPEN).
+
+    Both the policy and value networks are optimized using the
+    supplied optimizer.
+
+    Args:
+        policy: Gaussian policy network.
+        value_net: Value function network.
+        optimizer: Optimizer containing parameters of both networks.
+        batch: Rollout batch returned by collect_segments().
+        kind: Surrogate objective, either "none", "clip", or "kl".
+        eps: PPO clipping parameter.
+        beta: KL penalty coefficient.
+        d_targ: Target KL divergence for adaptive beta adjustment.
+        epochs: Number of optimization epochs.
+        minibatch: Number of samples per minibatch.
+        gamma: Discount factor used by GAE.
+        lam: GAE lambda parameter.
+        generator: Optional PyTorch random number generator.
+
+    Returns:
+        Dictionary containing Python floats:
+            "kl": Mean KL divergence after the update.
+            "clip_frac": Fraction of samples outside the clipping range.
+            "beta": KL penalty coefficient for the next update.
+    """
+
+    # Validate the selected surrogate objective.
+    if kind not in ("none", "clip", "kl"):
+        raise ValueError("kind must be 'none', 'clip', or 'kl'.")
+
+    # ---------------------------------------------------------
+    # 1. Calculate advantages and value targets.
+    # ---------------------------------------------------------
+
+    advantages = truncated_gae(
+        batch["rewards"],
+        batch["values"],
+        batch["dones"],
+        gamma=gamma,
+        lam=lam
+    )
+
+    # Value targets are the sum of advantages and old value estimates.
+    targets = advantages + batch["values"][:-1]
+
+    # ---------------------------------------------------------
+    # 2. Flatten the rollout samples from (T, N) to (NT,).
+    # ---------------------------------------------------------
+
+    obs = batch["obs"].reshape(-1, batch["obs"].shape[-1])
+    actions = batch["actions"].reshape(-1, batch["actions"].shape[-1])
+
+    old_log_prob = batch["log_probs"].reshape(-1)
+    advantages = advantages.reshape(-1)
+    targets = targets.reshape(-1)
+
+    # Total number of rollout samples.
+    n = obs.shape[0]
+
+    # ---------------------------------------------------------
+    # 3. Save the old policy parameters before optimization.
+    # ---------------------------------------------------------
+
+    with torch.no_grad():
+        old_mean, old_log_std = policy(obs)
+
+    # ---------------------------------------------------------
+    # 4. Perform K epochs of minibatch optimization.
+    # ---------------------------------------------------------
+
+    for _ in range(epochs):
+
+        # Shuffle the rollout samples for each optimization epoch.
+        perm = torch.randperm(n, generator=generator)
+
+        for start in range(0, n, minibatch):
+
+            # Select the current minibatch.
+            b = perm[start:start + minibatch]
+
+            # Compute the new policy's Gaussian parameters.
+            mean, log_std = policy(obs[b])
+
+            # Calculate new policy log-probabilities.
+            log_prob = gaussian_log_prob(
+                mean,
+                log_std,
+                actions[b]
+            )
+
+            # -------------------------------------------------
+            # Select the appropriate surrogate objective.
+            # -------------------------------------------------
+
+            if kind == "none":
+
+                # Unclipped probability-ratio objective.
+                objective = surrogate_objective(
+                    log_prob,
+                    old_log_prob[b],
+                    advantages[b]
+                )
+
+            elif kind == "clip":
+
+                # Clipped PPO surrogate objective.
+                objective = surrogate_objective(
+                    log_prob,
+                    old_log_prob[b],
+                    advantages[b],
+                    eps=eps
+                )
+
+            else:  # kind == "kl"
+
+                # Calculate per-sample KL divergence.
+                kl = gaussian_kl(
+                    old_mean[b],
+                    old_log_std[b],
+                    mean,
+                    log_std
+                )
+
+                # KL-penalized surrogate objective.
+                objective = kl_penalty_objective(
+                    log_prob,
+                    old_log_prob[b],
+                    advantages[b],
+                    kl,
+                    beta
+                )
+
+            # -------------------------------------------------
+            # Calculate the value function loss.
+            # -------------------------------------------------
+
+            value_pred = value_net(obs[b]).squeeze(-1)
+
+            value_loss = (
+                (value_pred - targets[b]) ** 2
+            ).mean()
+
+            # -------------------------------------------------
+            # Optimize both networks.
+            # -------------------------------------------------
+
+            optimizer.zero_grad()
+
+            # Maximize the policy objective while minimizing
+            # the value function's mean squared error.
+            loss = value_loss - objective
+
+            loss.backward()
+
+            optimizer.step()
+
+    # ---------------------------------------------------------
+    # 5. Evaluate the updated policy on all rollout samples.
+    # ---------------------------------------------------------
+
+    with torch.no_grad():
+
+        # Obtain updated Gaussian policy parameters.
+        new_mean, new_log_std = policy(obs)
+
+        # Calculate the updated policy's log-probabilities.
+        new_log_prob = gaussian_log_prob(
+            new_mean,
+            new_log_std,
+            actions
+        )
+
+        # Calculate the probability ratios.
+        ratio = torch.exp(new_log_prob - old_log_prob)
+
+        # Calculate mean KL divergence from old policy to new policy.
+        d = gaussian_kl(
+            old_mean,
+            old_log_std,
+            new_mean,
+            new_log_std
+        ).mean().item()
+
+        # Calculate the fraction of samples outside the clipping range.
+        clip_frac = (
+            (ratio - 1.0).abs() > eps
+        ).float().mean().item()
+
+    # ---------------------------------------------------------
+    # 6. Adapt the KL penalty coefficient for the next update.
+    # ---------------------------------------------------------
+
+    if kind == "kl" and d_targ is not None:
+        beta = update_beta(beta, d, d_targ)
+
+    # Return Python floats as required.
+    return {
+        "kl": float(d),
+        "clip_frac": float(clip_frac),
+        "beta": float(beta)
+    }
+
