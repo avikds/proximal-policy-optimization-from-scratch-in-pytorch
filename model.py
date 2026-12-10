@@ -865,3 +865,101 @@ class SharedActorCritic(nn.Module):
 
         return actions.squeeze(-1)
 
+# Step 10 - combined_objective
+import torch.nn.functional as F
+
+
+def combined_objective(net, obs, actions, old_log_prob, advantages,
+                       value_targets, eps, c1=1.0, c2=0.01):
+    """
+    Compute the combined PPO objective for a shared actor-critic network.
+
+    The objective combines:
+        - Clipped policy surrogate objective.
+        - Value function loss.
+        - Policy entropy bonus.
+
+    Both policy and value heads share the same feature-extraction network.
+
+    Args:
+        net: SharedActorCritic network.
+        obs: Observations, shape (B, obs_dim).
+        actions: Discrete actions, shape (B,).
+        old_log_prob: Old policy log-probabilities, shape (B,).
+        advantages: Estimated advantages, shape (B,).
+        value_targets: Value function targets, shape (B,).
+        eps: PPO clipping parameter.
+        c1: Coefficient for the value function loss.
+        c2: Coefficient for the entropy bonus.
+
+    Returns:
+        objective: Scalar tensor containing the combined objective.
+        parts: Dictionary containing the individual objective terms
+               as Python floats: "clip", "vf", and "entropy".
+    """
+
+    # ---------------------------------------------------------
+    # 1. Forward pass through the shared actor-critic network.
+    # ---------------------------------------------------------
+
+    logits, values = net(obs)
+
+    # ---------------------------------------------------------
+    # 2. Calculate current policy log-probabilities.
+    # ---------------------------------------------------------
+
+    # Compute log-probabilities for all discrete actions.
+    all_log_probs = F.log_softmax(logits, dim=-1)
+
+    # Select the log-probability corresponding to each sampled action.
+    log_probs = all_log_probs.gather(
+        dim=-1,
+        index=actions.long().unsqueeze(-1)
+    ).squeeze(-1)
+
+    # ---------------------------------------------------------
+    # 3. Calculate the clipped policy surrogate objective.
+    # ---------------------------------------------------------
+
+    clip_objective = surrogate_objective(
+        log_probs,
+        old_log_prob,
+        advantages,
+        eps=eps
+    )
+
+    # ---------------------------------------------------------
+    # 4. Calculate the value function loss.
+    # ---------------------------------------------------------
+
+    value_loss = ((values - value_targets) ** 2).mean()
+
+    # ---------------------------------------------------------
+    # 5. Calculate the policy entropy bonus.
+    # ---------------------------------------------------------
+
+    # Convert policy logits into action probabilities.
+    probs = torch.softmax(logits, dim=-1)
+
+    # Calculate categorical entropy for each observation.
+    entropy = -(probs * all_log_probs).sum(dim=-1).mean()
+
+    # ---------------------------------------------------------
+    # 6. Combine all three objective components.
+    # ---------------------------------------------------------
+
+    objective = (
+        clip_objective
+        - c1 * value_loss
+        + c2 * entropy
+    )
+
+    # Store individual terms as Python floats for diagnostics.
+    parts = {
+        "clip": float(clip_objective.detach().item()),
+        "vf": float(value_loss.detach().item()),
+        "entropy": float(entropy.detach().item())
+    }
+
+    return objective, parts
+
