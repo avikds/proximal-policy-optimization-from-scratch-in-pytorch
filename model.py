@@ -1156,3 +1156,146 @@ def train_shared(env_name="cartpole", total_steps=40960, n_actors=8, T=128, epoc
         "net": net
     }
 
+# Step 12 - surrogate_along_update
+import copy
+
+
+def surrogate_along_update(policy_old, policy_new, obs, actions, advantages, factors, eps=0.2):
+    """
+    Evaluate PPO surrogate objectives along the parameter interpolation
+    between an old policy and an updated policy.
+
+    For each interpolation factor f, construct a policy with parameters:
+
+        theta_f = theta_old + f * (theta_new - theta_old)
+
+    Evaluate the KL divergence, unclipped objective, clipped term,
+    and complete clipped objective at each interpolated policy.
+
+    Neither the original policy nor the updated policy is modified.
+
+    Args:
+        policy_old: Original GaussianPolicy network.
+        policy_new: Updated GaussianPolicy network with matching architecture.
+        obs: Observations, shape (B, obs_dim).
+        actions: Actions, shape (B, act_dim).
+        advantages: Advantage estimates, shape (B,).
+        factors: Iterable of interpolation factors.
+        eps: PPO clipping parameter.
+
+    Returns:
+        Dictionary containing four lists of Python floats:
+            "kl": Mean KL divergence from old to interpolated policy.
+            "cpi": Unclipped probability-ratio objective.
+            "clip_term": Mean clipped-ratio objective.
+            "clip": Complete PPO clipped surrogate objective.
+    """
+
+    # Store the results for each interpolation factor.
+    results = {
+        "kl": [],
+        "cpi": [],
+        "clip_term": [],
+        "clip": []
+    }
+
+    # Obtain the original policy parameters.
+    old_state = policy_old.state_dict()
+
+    # Obtain the updated policy parameters.
+    new_state = policy_new.state_dict()
+
+    # Calculate the old policy distribution and log-probabilities.
+    with torch.no_grad():
+
+        mean_old, log_std_old = policy_old(obs)
+
+        old_log_prob = gaussian_log_prob(
+            mean_old,
+            log_std_old,
+            actions
+        )
+
+        # Evaluate each point along the parameter interpolation path.
+        for f in factors:
+
+            # Create an independent copy of the old policy.
+            interpolated_policy = copy.deepcopy(policy_old)
+
+            # Interpolate every entry in the state dictionary.
+            interpolated_state = {
+                key: old_state[key] + f * (new_state[key] - old_state[key])
+                for key in old_state
+            }
+
+            # Load the interpolated parameters into the copied policy.
+            interpolated_policy.load_state_dict(interpolated_state)
+
+            # Compute the interpolated policy's Gaussian parameters.
+            mean, log_std = interpolated_policy(obs)
+
+            # Calculate the interpolated policy's log-probabilities.
+            log_prob = gaussian_log_prob(
+                mean,
+                log_std,
+                actions
+            )
+
+            # -------------------------------------------------
+            # 1. Calculate KL divergence: KL[old || interpolated].
+            # -------------------------------------------------
+
+            kl = gaussian_kl(
+                mean_old,
+                log_std_old,
+                mean,
+                log_std
+            ).mean()
+
+            # -------------------------------------------------
+            # 2. Calculate the probability ratio.
+            # -------------------------------------------------
+
+            ratio = torch.exp(log_prob - old_log_prob)
+
+            # -------------------------------------------------
+            # 3. Calculate the unclipped CPI objective.
+            # -------------------------------------------------
+
+            cpi = surrogate_objective(
+                log_prob,
+                old_log_prob,
+                advantages
+            )
+
+            # -------------------------------------------------
+            # 4. Calculate the clipped-ratio term alone.
+            # -------------------------------------------------
+
+            clipped_ratio = torch.clamp(
+                ratio,
+                min=1.0 - eps,
+                max=1.0 + eps
+            )
+
+            clip_term = (clipped_ratio * advantages).mean()
+
+            # -------------------------------------------------
+            # 5. Calculate the complete PPO clipped objective.
+            # -------------------------------------------------
+
+            clip = surrogate_objective(
+                log_prob,
+                old_log_prob,
+                advantages,
+                eps=eps
+            )
+
+            # Store the measurements as Python floats.
+            results["kl"].append(float(kl.item()))
+            results["cpi"].append(float(cpi.item()))
+            results["clip_term"].append(float(clip_term.item()))
+            results["clip"].append(float(clip.item()))
+
+    return results
+

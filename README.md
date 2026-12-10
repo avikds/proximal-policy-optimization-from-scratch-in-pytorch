@@ -21,6 +21,7 @@ python scaffold.py
 - [x] **9.** SharedActorCritic
 - [x] **10.** combined_objective
 - [x] **11.** train_shared
+- [x] **12.** surrogate_along_update
 
 ---
 
