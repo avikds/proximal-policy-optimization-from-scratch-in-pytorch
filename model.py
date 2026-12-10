@@ -134,3 +134,36 @@ class GaussianPolicy(nn.Module):
         # Reparameterized Gaussian sampling.
         return mean + torch.exp(log_std) * noise
 
+# Step 2 - gaussian_kl
+def gaussian_kl(mean_old, log_std_old, mean, log_std):
+    """
+    Compute the KL divergence KL[old || new] between two diagonal Gaussian
+    distributions, summed over the action dimensions.
+
+    Args:
+        mean_old: Old policy means, shape (B, act_dim).
+        log_std_old: Old policy log standard deviations, shape (B, act_dim).
+        mean: New policy means, shape (B, act_dim).
+        log_std: New policy log standard deviations, shape (B, act_dim).
+
+    Returns:
+        Tensor of shape (B,), containing the KL divergence for each row.
+    """
+
+    # Compute the squared ratio of old and new standard deviations.
+    variance_ratio = (2.0 * (log_std_old - log_std)).exp()
+
+    # Compute the squared difference between the policy means,
+    # normalized by the variance of the new policy.
+    mean_difference = (mean_old - mean).square() * (-2.0 * log_std).exp()
+
+    # Analytical KL divergence for diagonal Gaussian distributions.
+    kl = (
+        log_std - log_std_old
+        + 0.5 * (variance_ratio + mean_difference)
+        - 0.5
+    )
+
+    # Sum over action dimensions to obtain one KL value per batch row.
+    return kl.sum(dim=-1)
+
