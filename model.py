@@ -963,3 +963,196 @@ def combined_objective(net, obs, actions, old_log_prob, advantages,
 
     return objective, parts
 
+# Step 11 - train_shared
+def train_shared(env_name="cartpole", total_steps=40960, n_actors=8, T=128, epochs=3, minibatch=256, lr=2.5e-4,
+                 eps=0.1, c1=1.0, c2=0.01, gamma=0.99, lam=0.95, seed=0):
+    """
+    Train a discrete-action PPO agent using a shared actor-critic network.
+
+    The policy and value function share their hidden layers.
+    The learning rate and PPO clipping parameter are linearly
+    annealed throughout training.
+
+    Args:
+        env_name: Name of the discrete-action environment.
+        total_steps: Total number of environment steps.
+        n_actors: Number of parallel environment actors.
+        T: Rollout segment length per actor.
+        epochs: Number of optimization epochs per iteration.
+        minibatch: Minibatch size for optimization.
+        lr: Initial Adam learning rate.
+        eps: Initial PPO clipping parameter.
+        c1: Value function loss coefficient.
+        c2: Entropy bonus coefficient.
+        gamma: Discount factor.
+        lam: GAE lambda parameter.
+        seed: Random seed for reproducibility.
+
+    Returns:
+        Dictionary containing:
+            "returns": Completed episode returns.
+            "log": Training statistics for every iteration.
+            "net": Trained shared actor-critic network.
+    """
+
+    # ---------------------------------------------------------
+    # 1. Initialize random seeds and the environment.
+    # ---------------------------------------------------------
+
+    torch.manual_seed(seed)
+
+    # Create a dedicated random number generator.
+    gen = torch.Generator().manual_seed(seed)
+
+    # Create the vectorized environment.
+    env = make_env(env_name, n_actors, seed)
+
+    # Initialize the shared policy-value network.
+    net = SharedActorCritic(
+        env.obs_dim,
+        env.act_dim
+    )
+
+    # Create an Adam optimizer for all network parameters.
+    optimizer = torch.optim.Adam(
+        net.parameters(),
+        lr=lr,
+        foreach=True
+    )
+
+    # Reset the environment.
+    obs = env.reset()
+
+    # ---------------------------------------------------------
+    # 2. Calculate the number of PPO training iterations.
+    # ---------------------------------------------------------
+
+    U = total_steps // (n_actors * T)
+
+    # Store training statistics.
+    log = []
+
+    # ---------------------------------------------------------
+    # 3. Perform PPO training with linear annealing.
+    # ---------------------------------------------------------
+
+    for u in range(U):
+
+        # Calculate the remaining training fraction.
+        alpha = 1.0 - u / U
+
+        # Linearly anneal the learning rate and clipping parameter.
+        current_lr = lr * alpha
+        current_eps = eps * alpha
+
+        # Update the learning rate for every optimizer parameter group.
+        for param_group in optimizer.param_groups:
+            param_group["lr"] = current_lr
+
+        # -----------------------------------------------------
+        # Collect rollout segments from parallel actors.
+        # -----------------------------------------------------
+
+        batch, obs = collect_segments(
+            env,
+            obs,
+            net,
+            net.value,
+            T,
+            generator=gen
+        )
+
+        # -----------------------------------------------------
+        # Calculate advantages and value targets.
+        # -----------------------------------------------------
+
+        advantages = truncated_gae(
+            batch["rewards"],
+            batch["values"],
+            batch["dones"],
+            gamma=gamma,
+            lam=lam
+        )
+
+        # Calculate the value targets.
+        value_targets = advantages + batch["values"][:-1]
+
+        # -----------------------------------------------------
+        # Flatten the T x N rollout samples.
+        # -----------------------------------------------------
+
+        flat_obs = batch["obs"].reshape(
+            -1, batch["obs"].shape[-1]
+        )
+
+        flat_actions = batch["actions"].reshape(-1)
+        old_log_prob = batch["log_probs"].reshape(-1)
+        advantages = advantages.reshape(-1)
+        value_targets = value_targets.reshape(-1)
+
+        # Total number of flattened rollout samples.
+        n = flat_obs.shape[0]
+
+        # -----------------------------------------------------
+        # Optimize the shared network using minibatch Adam.
+        # -----------------------------------------------------
+
+        for _ in range(epochs):
+
+            # Generate a fresh random permutation for this epoch.
+            perm = torch.randperm(
+                n,
+                generator=gen
+            )
+
+            # Divide the samples into minibatches.
+            for start in range(0, n, minibatch):
+
+                b = perm[start:start + minibatch]
+
+                # Compute the combined PPO objective.
+                objective, parts = combined_objective(
+                    net,
+                    flat_obs[b],
+                    flat_actions[b],
+                    old_log_prob[b],
+                    advantages[b],
+                    value_targets[b],
+                    current_eps,
+                    c1=c1,
+                    c2=c2
+                )
+
+                # Clear previously accumulated gradients.
+                optimizer.zero_grad()
+
+                # Maximize the objective by minimizing its negative.
+                loss = -objective
+
+                # Backpropagate through the shared network.
+                loss.backward()
+
+                # Update the network parameters.
+                optimizer.step()
+
+        # -----------------------------------------------------
+        # 4. Record statistics for the current iteration.
+        # -----------------------------------------------------
+
+        log.append({
+            "alpha": alpha,
+            "lr": current_lr,
+            "eps": current_eps,
+            **parts
+        })
+
+    # ---------------------------------------------------------
+    # 5. Return training results and the trained network.
+    # ---------------------------------------------------------
+
+    return {
+        "returns": env.episode_returns,
+        "log": log,
+        "net": net
+    }
+
