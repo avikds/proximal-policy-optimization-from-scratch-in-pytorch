@@ -352,3 +352,65 @@ def surrogate_objective(log_prob, old_log_prob, advantages, eps=None):
         clipped_objective
     ).mean()
 
+# Step 6 - kl_penalty_objective
+def kl_penalty_objective(log_prob, old_log_prob, advantages, kl, beta):
+    """
+    Compute the KL-penalized PPO surrogate objective.
+
+    The objective is the mean of the probability-ratio surrogate
+    minus the KL divergence penalty.
+
+    Args:
+        log_prob: Current policy log-probabilities, shape (B,).
+        old_log_prob: Old policy log-probabilities, shape (B,).
+        advantages: Estimated advantages, shape (B,).
+        kl: Per-sample KL divergence between old and new policies,
+            shape (B,).
+        beta: Scalar coefficient controlling the KL penalty.
+
+    Returns:
+        Scalar tensor containing the mean KL-penalized objective.
+    """
+
+    # Calculate the probability ratio between the current and old policies.
+    ratio = torch.exp(log_prob - old_log_prob)
+
+    # Calculate the probability-ratio surrogate objective.
+    surrogate = ratio * advantages
+
+    # Subtract the KL divergence penalty.
+    penalized_objective = surrogate - beta * kl
+
+    # Average across the minibatch.
+    return penalized_objective.mean()
+
+
+def update_beta(beta, d, d_targ):
+    """
+    Adapt the KL penalty coefficient for the next policy update.
+
+    According to the paper's adaptive rule:
+        - Halve beta if measured KL is below d_targ / 1.5.
+        - Double beta if measured KL exceeds 1.5 * d_targ.
+        - Otherwise, keep beta unchanged.
+
+    Args:
+        beta: Current KL penalty coefficient.
+        d: Measured mean KL divergence from the latest update.
+        d_targ: Target KL divergence.
+
+    Returns:
+        Updated beta coefficient.
+    """
+
+    # Reduce the penalty coefficient when KL divergence is too small.
+    if d < d_targ / 1.5:
+        return beta / 2.0
+
+    # Increase the penalty coefficient when KL divergence is too large.
+    elif d > 1.5 * d_targ:
+        return beta * 2.0
+
+    # Keep the coefficient unchanged when KL is within the target range.
+    return beta
+
